@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # coding: utf-8
 
 # Copyright the oVirt Authors
@@ -29,9 +29,27 @@ from github_api import GithubAPI
 
 TEMPLATE_FILE = "release_notes.template"
 ORG_LINK = "https://github.com/oVirt/"
+ORDINALS = {
+    1: "First",
+    2: "Second",
+    3: "Third",
+    4: "Fourth",
+    5: "Fifth",
+    6: "Sixth",
+    7: "Seventh",
+    8: "Eighth",
+    9: "Ninth",
+    10: "Tenth",
+}
 
 
-def generate_template(target_release, authors, release_type):
+def generate_template(
+    target_release,
+    authors,
+    release_type,
+    release=None,
+    release_date="Not planned",
+):
     """
     Generate the template part of the release notes
     """
@@ -44,40 +62,51 @@ def generate_template(target_release, authors, release_type):
             current_date=datetime.now().strftime("%B %d %Y"),
             authors="\n  - ".join(sorted(authors)),
             release_type=release_type,
+            release=ORDINALS[release] if release else None,
+            release_date=release_date,
         )
     )
 
 
-def generate_contributors_section(git_api, include_projects, repos):
+def generate_contributors_section(
+    git_api, include_projects, repos, stage=None
+):
     """
     Generate the contributors section after the template
     """
     sys.stdout.write("### Contributors\n\n")
     contributors = {}
     for repo in repos:
+        if stage:
+            stage.step(f"Collecting contributors from {repo}")
         contributors = git_api.collect_contributors(repo, contributors)
     contributors = dict(sorted(contributors.items()))
     sys.stdout.write(
         f"{len(contributors)} people contributed to this release:\n\n"
     )
-    for contributor, repo in contributors.items():
+    for contributor, repos in contributors.items():
         if include_projects:
-            sys.stdout.write(f"* {contributor} (Contributed to: {repo})\n")
+            project_list = ", ".join(sorted(repos))
+            sys.stdout.write(
+                f"* {contributor} (Contributed to: {project_list})\n"
+            )
         else:
             sys.stdout.write(f"* {contributor}\n")
     sys.stdout.write("\n")
 
 
-def generate_new_releases_section(git_api, repos):
+def generate_new_releases_section(git_api, repos, stage=None):
     """
     Generate the new releases section after the template
     """
     sys.stdout.write("### New Releases\n\n")
-    new_tags = {
-        repo: git_api.check_tag_against_date(repo)
-        for repo in repos
-        if git_api.check_tag_against_date(repo) is not None
-    }
+    new_tags = {}
+    for repo in repos:
+        if stage:
+            stage.step(f"Checking tags of {repo}")
+        tag = git_api.check_tag_against_date(repo)
+        if tag is not None:
+            new_tags[repo] = tag
     if new_tags:
         for repo, tag in new_tags.items():
             github_link = f"{ORG_LINK}/{repo}/releases/tag/{tag['name']}"
@@ -92,28 +121,124 @@ def main():
     Main function to parse arguments and generate the full release notes
     """
     parser = argparse.ArgumentParser(
-        description='Generate release notes from template'
+        description="Generate release notes from template"
     )
-    parser.add_argument('target_release', metavar='TARGET-RELEASE',
-                        help='target release. e.g. 4.2.0')
-    parser.add_argument('--contrib-project-list', action='store_true',
-                        help='if included, list projects '
-                             'each author contributed to')
+    parser.add_argument(
+        "target_release",
+        metavar="TARGET-RELEASE",
+        help="target release. e.g. 4.2.0"
+    )
+    parser.add_argument(
+        "--contrib-project-list",
+        action="store_true",
+        help="if included, list projects each author contributed to",
+    )
     # Important: these need to be part of the authors list on ovirt-site
-    parser.add_argument('--release-author', type=str,
-                        help='add the specified (comma separated) author(s) '
-                             'id(s) to the \'authors:\' tag of the notes')
-    parser.add_argument('--release-type', type=str,
-                        help='release type: alpha, beta, rc, empty if GA')
+    parser.add_argument(
+        "--release-author",
+        type=str,
+        help="add the specified (comma separated) author(s) "
+        "id(s) to the 'authors:' tag of the notes",
+    )
+    parser.add_argument(
+        "--release-type",
+        type=str,
+        choices=("alpha", "beta", "rc"),
+        help="release type: alpha, beta, rc, empty if GA",
+    )
+    parser.add_argument(
+        "--release",
+        type=int,
+        choices=ORDINALS,
+        help="sequence number of a pre-release, e.g. 1",
+    )
+    parser.add_argument(
+        "--release-date", default="Not planned", help="planned release date"
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="suppress progress messages on stderr"
+    )
     args = parser.parse_args()
+
+    class ProgressBar:
+        """Single-line progress bar on stderr (plain log lines if not a TTY)"""
+
+        BAR_WIDTH = 30
+
+        def __init__(self, total, quiet=False):
+            self.total = total
+            self.quiet = quiet
+            self.tty = sys.stderr.isatty()
+            self.current = 0
+
+        def step(self, description=""):
+            self.current += 1
+            if self.quiet:
+                return
+            if not self.tty:
+                sys.stderr.write(
+                    f"[{self.current}/{self.total}] " f"{description}\n"
+                )
+                sys.stderr.flush()
+                return
+            ratio = self.current / self.total
+            filled = round(ratio * self.BAR_WIDTH)
+            bar = "#" * filled + "-" * (self.BAR_WIDTH - filled)
+            line = (
+                f"[{self.current}/{self.total}] "
+                f"[{bar}] {ratio:.0%}  {description}"
+            )
+            # Clear any characters left by a longer previous repository name.
+            sys.stderr.write(f"\r{line}\x1b[K")
+            if self.current == self.total:
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    class Stage:
+        """Progress helper for one stage: bar on TTYs, log lines otherwise"""
+
+        def __init__(self, total, quiet=False):
+            self._bar = ProgressBar(total, quiet)
+
+        def step(self, description=""):
+            self._bar.step(description)
+
+    def progress(msg):
+        if not args.quiet:
+            sys.stderr.write(f"{msg}\n")
+            sys.stderr.flush()
+
+    if args.release is not None and args.release_type is None:
+        parser.error("--release requires --release-type")
     load_dotenv()
     author_list = args.release_author.split(",") if args.release_author else []
     github_api_key = os.getenv("GITHUB-API-KEY")
+    progress("Fetching GitHub release date...")
     git_api = GithubAPI(github_api_key)
+    progress("Fetching repository list...")
     repos = git_api.fetch_repositories()
-    generate_template(args.target_release, author_list, args.release_type)
-    generate_new_releases_section(git_api, repos)
-    generate_contributors_section(git_api, args.contrib_project_list, repos)
+    progress(f"Found {len(repos)} repositories")
+    generate_template(
+        args.target_release,
+        author_list,
+        args.release_type,
+        args.release,
+        args.release_date,
+    )
+    progress("Checking tags for new releases...")
+    generate_new_releases_section(
+        git_api, repos, stage=Stage(len(repos), args.quiet)
+    )
+    progress("Collecting contributors...")
+    generate_contributors_section(
+        git_api,
+        args.contrib_project_list,
+        repos,
+        stage=Stage(len(repos), args.quiet),
+    )
+    progress("Done")
 
 
 if __name__ == "__main__":
