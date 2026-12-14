@@ -15,62 +15,102 @@
 # Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
 
 import requests
+import sys
 
-
-GITHUB_API_URL = 'https://api.github.com'
-ORG_NAME = 'ovirt'
+GITHUB_API_URL = "https://api.github.com"
+ORG_NAME = "ovirt"
+ORG_LINK = f"{GITHUB_API_URL}/orgs/{ORG_NAME}"
 HEADERS = {}
-BOTS = ['Dependabot[Bot]', 'Github-Actions[Bot]']
+BOTS = ["Dependabot[Bot]", "Github-Actions[Bot]"]
 REPO_LINK = f"{GITHUB_API_URL}/repos/{ORG_NAME}"
+MAX_BASELINE_TAG_PAGES = 3
 contributer_cache = {}
+
+
+class ReleaseBaselineError(RuntimeError):
+    """The release-history baseline could not be determined."""
 
 
 class GithubAPI:
     """
     Class containing interactions with the github api
     """
-    def __init__(self, github_api_key):
-        self.headers = {
-            "Authorization": f"token {github_api_key}"
-        }
-        self.last_release = self.get_latest_release_date("ovirt-engine")
 
-    def collect_contributors(self, repo, contributors):
+    def __init__(self, github_api_key):
+        self.headers = {"Authorization": f"token {github_api_key}"}
+        self.last_release = self.get_latest_release_date("ovirt-engine")
+        self._tag_cache = {}
+
+    def _notify(self, progress, message):
+        if progress is None:
+            return
+        progress(message)
+
+    def _get_all_pages(self, url, params=None, progress=None):
+        """Fetch every page of a GitHub API endpoint."""
+        items = []
+        page = 0
+        while url:
+            page += 1
+            response = requests.get(
+                url, headers=self.headers, params=params, timeout=60
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict):
+                data = data.get("items", [])
+            items.extend(data)
+            url = response.links.get("next", {}).get("url")
+            params = None  # The next-page URL already contains its parameters.
+        return items
+
+    def collect_contributors(self, repo, contributors, progress=None):
         """
         Collect contributions from a specific repo since the last release date
         """
-        params = f"per_page=100&since={self.last_release}"
-        url = f"{REPO_LINK}/{repo}/commits?{params}"
-        response = requests.get(url, headers=self.headers, timeout=60)
-        # just return contributors if the repo is empty or doesn't exist
-        if response.status_code != 200:
-            return contributors
-        data = response.json()
-        for commit in data:
-            if str(commit["commit"]["author"]["name"]).title() in BOTS:
-                continue
-            if contributors.get(self.get_author(commit), None) is not None:
-                contributors[self.get_author(commit)] += f", {repo}"
-            else:
-                contributors.update({self.get_author(commit): f"{repo}"})
+        url = f"{REPO_LINK}/{repo}/commits"
+        params = {"per_page": 100, "since": self.last_release}
+        page = 0
+        while url:
+            response = requests.get(
+                url, headers=self.headers, params=params, timeout=60
+            )
+            if response.status_code == 409:
+                # GitHub returns 409 for repositories without commits.
+                return contributors
+            if response.status_code in (403, 404, 410, 423):
+                # Unusable repositories (deleted, renamed, empty, locked)
+                # do not add contributors; skip them and keep the run going.
+                print(
+                    f"Skipping contributors for {repo}: "
+                    f"HTTP {response.status_code}",
+                    file=sys.stderr,
+                )
+                return contributors
+            response.raise_for_status()
+            data = response.json()
+            page += 1
+            for commit in data:
+                if str(commit["commit"]["author"]["name"]).title() in BOTS:
+                    continue
+                author = self.get_author(commit)
+                contributors.setdefault(author, set()).add(repo)
+            url = response.links.get("next", {}).get("url")
+            params = None  # The next-page URL already contains its parameters.
         return contributors
 
     def fetch_repositories(self):
-        """"
+        """
         Fetch all non archived repositories in the ovirt organization
         """
-        params = f"per_page=100&q=org:{ORG_NAME} archived:false"
-        url = f"{GITHUB_API_URL}/search/repositories?{params}"
-
-        response = requests.get(url, headers=self.headers, timeout=60)
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Error fetching repositories: "
-                f"{response.status_code} - {response.text}"
-            )
-        data = response.json().get('items', [])
-        repo_names = [f"{x['name']}" for x in data]
-        return repo_names
+        # The search endpoint does not paginate via the 'Link' header, so use
+        # /orgs/{org}/repos, which works with _get_all_pages.
+        url = f"{ORG_LINK}/repos"
+        params = {"per_page": 100}
+        data = self._get_all_pages(url, params)
+        return sorted(
+            repo["name"] for repo in data if not repo.get("archived", False)
+        )
 
     @staticmethod
     def get_author(commit):
@@ -79,65 +119,90 @@ class GithubAPI:
         If the commit is made by an existing github user, link to their profile
         If not, link to their email
         """
-        author_name = str(commit['commit']['author']['name']).title()
+        author_name = str(commit["commit"]["author"]["name"]).title()
         if commit["author"] is not None:
             # cache name linked to github account, reduces duplicates in list
-            github_url = commit['author']['html_url']
+            github_url = commit["author"]["html_url"]
             if contributer_cache.get(github_url, None) is not None:
-                github_account = commit['author']['html_url']
+                github_account = commit["author"]["html_url"]
                 contributor_name = contributer_cache[github_account]
                 return f"[{contributor_name}]({commit['author']['html_url']})"
             else:
-                contributer_cache[commit['author']['html_url']] = author_name
+                contributer_cache[commit["author"]["html_url"]] = author_name
             return f"[{author_name}]({commit['author']['html_url']})"
         else:
             return f"[{author_name}]({commit['commit']['author']['email']})"
 
-    def collect_latest_tag(self, repo):
+    def _get_commit_date(self, repo, tag):
         """
-        Collect tags from repo and returns latest release tag
+        Return the commit date of a tag, or None if it cannot be fetched.
+        """
+        response = requests.get(
+            tag["commit"]["url"], headers=self.headers, timeout=60
+        )
+        if response.status_code == 200:
+            return response.json()["commit"]["committer"]["date"]
+        if response.status_code in (403, 404, 410, 409):
+            print(
+                f"Failed to fetch commit date of tag {tag['name']} "
+                f"in {repo}: HTTP {response.status_code}",
+                file=sys.stderr,
+            )
+            return None
+        response.raise_for_status()
+
+    def collect_latest_tag(self, repo, progress=None, max_pages=0):
+        """
+        Collect tags from repo and return the latest release tag, checking
+        each page as it arrives instead of fetching every tag first.
         """
         url = f"{REPO_LINK}/{repo}/tags"
-        response = requests.get(url, headers=self.headers, timeout=60)
-        if response.status_code != 200:
-            return None
-        data = response.json()
-        if len(data) == 0:
-            return None
-        for tag in data:
-            if str(tag['name']).startswith(repo):
-                return tag
+        params = {"per_page": 100}
+        page = 0
+        while url and (not max_pages or page < max_pages):
+            response = requests.get(
+                url, headers=self.headers, params=params, timeout=60
+            )
+            response.raise_for_status()
+            page += 1
+            for tag in response.json():
+                if str(tag["name"]).startswith(repo):
+                    return tag
+            url = response.links.get("next", {}).get("url")
+            params = None  # The next-page URL already contains its parameters.
+        return None
 
-    def check_tag_against_date(self, repo):
+    def check_tag_against_date(self, repo, progress=None):
         """
         Collect the latest tag and see if it is after the last engine release
         """
-        latest_tag = self.collect_latest_tag(repo)
+        if repo in self._tag_cache:
+            latest_tag = self._tag_cache[repo]
+        else:
+            latest_tag = self.collect_latest_tag(repo, progress)
+            self._tag_cache[repo] = latest_tag
         if latest_tag is None:
             return None
-        commit_url = latest_tag['commit']['url']
-        response = requests.get(commit_url, headers=self.headers, timeout=60)
-        if response.status_code != 200:
-            print("failed fetch latest tag commit")
+        commit_date = self._get_commit_date(repo, latest_tag)
+        if commit_date is None or commit_date <= self.last_release:
             return None
-        data = response.json()
-        commit_date = data["commit"]["committer"]["date"]
-        if commit_date > self.last_release:
-            return latest_tag
-        return None
+        return latest_tag
 
     def get_latest_release_date(self, repo):
         """
         Get the latest release date based on github tags
         """
-        tag = self.collect_latest_tag(repo)
+        tag = self.collect_latest_tag(repo, max_pages=MAX_BASELINE_TAG_PAGES)
         if tag is None:
-            # Returns a very old date, to prevent breaking API calls
-            return "1970-01-01T00:00:00Z"
-        url_commit = tag['commit']['url']
-        response = requests.get(url_commit, headers=self.headers, timeout=60)
-        if response.status_code != 200:
-            return "1970-01-01T00:00:00Z"
-        data = response.json()
-        commit_date = data["commit"]["committer"]["date"]
+            raise ReleaseBaselineError(
+                f"Could not determine release baseline for {repo}: "
+                f"no '{repo}*' tag found in the first "
+                f"{MAX_BASELINE_TAG_PAGES} pages of tags"
+            )
+        commit_date = self._get_commit_date(repo, tag)
+        if commit_date is None:
+            raise ReleaseBaselineError(
+                f"Could not fetch the commit date of the latest "
+                f"release tag of {repo}"
+            )
         return commit_date

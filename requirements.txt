@@ -1,1 +1,5 @@
 looseversion>=1.0.0
+python-dotenv>=1.0.0
+Jinja2>=3.1.0
+requests>=2.31.0
+pytest>=7.0.0

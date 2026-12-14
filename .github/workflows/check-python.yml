@@ -9,9 +9,15 @@ on:
   push:
     paths:
       - "*.py"
+      - "tests/**/*.py"
+      - "requirements.txt"
+      - ".github/workflows/check-python.yml"
   pull_request:
     paths:
       - "*.py"
+      - "tests/**/*.py"
+      - "requirements.txt"
+      - ".github/workflows/check-python.yml"
 
 jobs:
   python-test:
@@ -30,3 +36,8 @@ jobs:
 
       - name: Check Python files
         run: flake8-3 *.py
+
+      - name: Run unit tests
+        run: |
+          pip3 install -r requirements.txt
+          python3 -m pytest tests/

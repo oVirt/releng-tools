@@ -10,8 +10,6 @@ page_classes: releases
 
 # oVirt {{ milestone }} release planning
 
-The oVirt {{ milestone }} code freeze is planned for {{ development_freeze }}.
-
 If no critical issues are discovered while testing this compose it will be released on {{ release_date }}.
 
 It has been planned to include in this release the content from this query:
@@ -31,19 +29,24 @@ designed to manage your entire enterprise infrastructure.
 oVirt uses the trusted KVM hypervisor and is built upon several other community
 projects, including libvirt, Gluster, PatternFly, and Ansible.
 
-This release is available now for CentOS Stream 8 and Red Hat Enterprise Linux 8.6 (or similar).
+This release is available now on x86_64 architecture for:
+
+* CentOS Stream 9
+* CentOS Stream 10
+* RHEL 9 and derivatives
+* RHEL 10 and derivatives
 
 To find out how to interact with oVirt developers and users and ask questions,
 visit our [community page](/community/).
-All issues or bugs should be reported via
-[oVirt GitHub](https://github.com/oVirt).
+All issues or bugs should be reported via [oVirt Github](https://github.com/oVirt).
 {% if release_type %}
 The oVirt Project makes no guarantees as to its suitability or usefulness.
 This pre-release should not to be used in production, and it is not feature
 complete.
 {% endif %}
 
-{% if not release_type %}
+{%- if not release_type %}
+
 If you'd like to try oVirt as quickly as possible, follow the instructions on
 the [Download](/download/) page.
 
@@ -59,20 +62,24 @@ To learn about features introduced before {{ milestone }}, see the
 {% else %}[release notes for previous versions](/documentation/#previous-release-notes).
 {%- endif -%}
 
-{% if release_type == "rc" %}
+{%- if release_type == "rc" %}
+
 ## RELEASE CANDIDATE
 
 In order to install this Release Candidate you will need to enable pre-release repository.
-{% endif %}{% if release_type == "alpha" %}
+{% endif %}
+{%- if release_type == "alpha" %}
+
 ## ALPHA RELEASE
 
 In order to install this Alplha Release you will need to enable pre-release repository.
-{% endif %}{% if release_type == "beta" %}
+{% endif %}
+{%- if release_type == "beta" %}
+
 ## BETA RELEASE
 
 In order to install this Beta Release you will need to enable pre-release repository.
 {% endif %}
-
 > IMPORTANT
 > If you are going to install on RHEL or derivatives please follow [Installing on RHEL](/download/install_on_rhel.html) first.
 
